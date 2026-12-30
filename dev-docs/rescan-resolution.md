@@ -43,3 +43,22 @@ escaped process keeps writing: normal and nonzero command exit codes survive,
 the writer is stopped, and scratch is removed. Negative tests preserve the
 fail-closed treatment of permission and unexpected I/O errors. Five regressions
 failed against the prior implementation; all seven passed after the repair.
+
+## Full-suite integration follow-up (2026-12-30)
+
+Application tests monkeypatch shared standard-library functions, including
+`os.open`, `os.name`, `time.sleep` and `shutil.disk_usage`. Per-case scratch is now
+removed by the outer teardown hook after fixture finalizers restore those
+functions. A separate owned Python observer reads real disk budgets; test fakes
+cannot trigger or hide a real budget violation. Its stdin lifetime stops it on
+parent death, and cleanup callbacks are registered before startup/handshake.
+
+The POSIX guard reaps adopted descendants while the primary command is still
+running, leaving the command leader to `Popen`. This prevents a terminated child
+from remaining visible as a zombie until the entire pytest session exits.
+
+Local Linux validation: 55 passed, two Windows-only skips; Ruff and wheel/sdist
+build passed. Regressions cover patched OS teardown, fake and actual disk pressure,
+observer startup failure and abrupt parent exit, and reaping during a live command.
+Host focused teardown/process cases passed 133 tests, and explicit/implicit
+retention checks passed 14 including xdist. Platform CI remains required.

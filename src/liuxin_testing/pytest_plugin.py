@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import _thread
+import json
 import signal
+import subprocess
+import sys
 import tempfile
 import threading
 import uuid
@@ -11,10 +14,11 @@ from pathlib import Path
 
 import pytest
 
-from .ownership import CleanupError, Run, check_budget, remove_tree
+from .ownership import CleanupError, Run, remove_tree
+from .process import start_process, stop_process
 
 _RUN = pytest.StashKey[Run]()
-_CASE = pytest.StashKey[Path]()
+_CASE = pytest.StashKey[list[Path]]()
 _ERRORS = pytest.StashKey[list]()
 
 
@@ -36,6 +40,8 @@ def _start(config, options=None):
         retain=bool(getattr(options, "liuxin_retain_scratch", False)),
     )
     run.__enter__()
+    # Register ownership before any observer startup/handshake can fail.
+    config.add_cleanup(run.close)
     config.stash[_RUN] = run
     config.stash[_ERRORS] = []
     old_base = getattr(options, "basetemp", None)
@@ -52,16 +58,35 @@ def _start(config, options=None):
             )
     _configure_paths(config, run)
     stopped = threading.Event()
+    # Application tests patch shared stdlib modules (disk_usage, os.open,
+    # os.name, time.sleep). Observe real budgets in a separate interpreter.
+    observer = start_process(
+        [sys.executable, str(Path(__file__).with_name("_budget.py"))],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    config.add_cleanup(lambda: stop_process(observer))
+    observer.stdin.write(
+        json.dumps(
+            {
+                "root": str(run.root),
+                "scratch": str(run.scratch),
+                "bounds": run.bounds,
+            }
+        ).encode()
+        + b"\n"
+    )
+    observer.stdin.flush()
 
     def monitor():
-        while not stopped.wait(1):
-            try:
-                check_budget(run.root, run.scratch, run.bounds)
-            except (CleanupError, OSError) as error:
-                if not stopped.is_set():
-                    config.stash[_ERRORS].append(str(error))
-                    _thread.interrupt_main()
-                return
+        message = observer.stdout.read(4096)
+        if not stopped.is_set():
+            config.stash[_ERRORS].append(
+                message.decode(errors="replace").strip()
+                or "Budget observer exited unexpectedly"
+            )
+            _thread.interrupt_main()
 
     watcher = threading.Thread(target=monitor, name="liuxin-test-budget", daemon=True)
     watcher.start()
@@ -74,7 +99,14 @@ def _start(config, options=None):
 
     def finish():
         stopped.set()
-        watcher.join(timeout=2)
+        observer.stdin.close()  # EOF stops the observer, including on parent death.
+        try:
+            observer.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            config.stash[_ERRORS].append("Budget observer did not stop")
+        finally:
+            stop_process(observer)
+            watcher.join(timeout=2)
         signal.signal(signal.SIGTERM, old_handler)
         run.record["gate_errors"] = list(config.stash[_ERRORS])
         run.close()
@@ -109,24 +141,24 @@ def pytest_configure(config):
 @pytest.fixture(autouse=True)
 def _liuxin_tempfiles(request, tmp_path, tmp_path_factory, monkeypatch):
     base = tmp_path_factory.getbasetemp().resolve()
+    paths = request.node.stash.setdefault(_CASE, [])
     if tmp_path.resolve().is_relative_to(base) and tmp_path.resolve() != base:
-        request.node.stash[_CASE] = tmp_path
+        paths.append(tmp_path)
     directory = request.config.stash[_RUN].scratch / "cases" / uuid.uuid4().hex
     directory.mkdir(parents=True)
+    paths.append(directory)
     monkeypatch.setattr(tempfile, "tempdir", str(directory))
     for name in ("TMPDIR", "TMP", "TEMP"):
         monkeypatch.setenv(name, str(directory))
     yield
-    if not request.config.stash[_RUN].retain:
-        remove_tree(directory, request.config.stash[_RUN].scratch)
 
 
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_runtest_teardown(item):
     yield
-    path = item.stash.get(_CASE, None)
+    paths = item.stash.get(_CASE, [])
     run = item.config.stash[_RUN]
-    if path and not run.retain:
+    for path in paths if not run.retain else []:
         try:
             remove_tree(path, run.scratch)
         except CleanupError as error:

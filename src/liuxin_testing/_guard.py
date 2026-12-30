@@ -140,6 +140,17 @@ def main():
                     pass
             atomic_json(destination, record)
             code = process.poll()
+            if os.name != "nt":
+                # Reap adopted orphans throughout a long-running command. Keep
+                # Popen's own leader for poll()/wait(); other descendants may
+                # still have a living parent and are not ours to reap yet.
+                for owner in record["members"]:
+                    if owner["pid"] == process.pid:
+                        continue
+                    try:
+                        os.waitpid(owner["pid"], os.WNOHANG)
+                    except ChildProcessError:
+                        pass
             if code is not None:
                 record.update(reason="exit", returncode=code)
                 break
