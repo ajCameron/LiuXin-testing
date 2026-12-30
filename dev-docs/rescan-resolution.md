@@ -62,3 +62,32 @@ build passed. Regressions cover patched OS teardown, fake and actual disk pressu
 observer startup failure and abrupt parent exit, and reaping during a live command.
 Host focused teardown/process cases passed 133 tests, and explicit/implicit
 retention checks passed 14 including xdist. Platform CI remains required.
+
+## Disk-full lifecycle follow-up (2026-12-30)
+
+Injected ENOSPC exposed partial-admission leases and payloads left behind when
+lifecycle records could not be written. Failed admission now cleans its partial
+allocation, even with retention requested. Closing releases its lease on every
+exit and remains retryable. A failed progress record no longer prevents physical
+cleanup; final evidence still must persist before success is reported.
+
+Worker disposal distinguishes a failed evidence write after verified shutdown
+from an unsafe or incomplete shutdown. Close and recovery can free payload first,
+then retry that final write. Interactive shutdown remembers failed disposal writes
+in the owning process until they succeed. Prepared-launch cancellation remains
+mandatory before deletion, so a late bootstrap cannot execute against deleted
+scratch. Live owner/guard leases, legacy records and foreign namespaces retain
+their conservative protections. New records declare their mandatory owner lease,
+allowing recovery after a failed final write even while the creator PID lives.
+
+Twenty-two focused cases cover admission stages and retention, progress/final
+record failures, close and recovery retries, interactive and abandoned workers,
+persistent I/O errors, launch cancellation, ownership protections and preservation
+of the primary cleanup error. The original implementation failed the five initial
+admission/close reproductions, then two further worker/recovery cases. All 22 now
+pass locally. The complete final suite and platform CI are recorded in the host
+integration evidence; previous platform results do not certify these new changes.
+
+Final Linux/Python 3.14 acceptance: **77 passed, two Windows-only skips**.
+The post-run verifier reports one completed outer run and worker, zero scratch
+bytes, zero recorded live processes and no problems. Ruff passed.

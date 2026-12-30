@@ -325,7 +325,11 @@ def _recover(root, dry_run=False):
             record["owner"].get("host") == HOST
             and record["owner"].get("namespace") == NAMESPACE
         )
-        if not closed_local and alive(record["owner"]):
+        leased_local = record.get("lease_required") and (
+            record["owner"].get("host") == HOST
+            and record["owner"].get("namespace") == NAMESPACE
+        )
+        if not closed_local and not leased_local and alive(record["owner"]):
             continue
         if record.get("retain_until", 0) > time.time():
             continue
@@ -351,18 +355,11 @@ def _recover(root, dry_run=False):
                 workers = set(evidence.glob("worker-*.json"))
                 workers.update(evidence / name for name in record.get("workers", []))
                 try:
-                    from .process import dispose_worker
-
                     for worker in workers:
                         if worker.is_symlink():
                             raise CleanupError("Linked worker record")
-                        if not dry_run:
-                            dispose_worker(worker)
                     if not dry_run:
-                        from .resources import recover_resources
-
-                        recover_resources(root, record["id"])
-                        remove_tree(scratch, root / "scratch")
+                        _clean_payload(root, record["id"], scratch, workers)
                         record.update(state="complete", recovered=time.time())
                         atomic_json(path, record)
                     results.append(
@@ -390,6 +387,25 @@ def recover(root=None, dry_run=False):
     # Per-run owner/guard leases serialize recovery. External services must never
     # hold the registry-wide admission lock.
     return _recover(root, dry_run)
+
+
+def _clean_payload(root, token, scratch, workers, *, retain=False):
+    from .process import WorkerEvidenceError, dispose_worker
+    from .resources import recover_resources
+
+    deferred = []
+    for path in workers:
+        try:
+            dispose_worker(path)
+        except WorkerEvidenceError:
+            # Physical disposal has already succeeded. Free the owned payload
+            # before retrying the evidence write on a potentially full volume.
+            deferred.append(path)
+    recover_resources(root, token)
+    if not retain:
+        remove_tree(scratch, root / "scratch")
+    for path in deferred:
+        dispose_worker(path)
 
 
 def prune_evidence(root):
@@ -450,6 +466,7 @@ class Run:
             schema=1,
             id=self.id,
             owner=identity(),
+            lease_required=True,
             state="running",
             started=time.time(),
             repo=str(Path(repo or Path.cwd()).resolve()),
@@ -463,33 +480,52 @@ class Run:
         self.previous_temp = tempfile.tempdir
         self.closed = False
         self.lease = None
+        self._activated = False
 
     def __enter__(self):
-        _recover(self.root)
-        with registry_lock(self.root):
-            prune_evidence(self.root)
-            check_budget(self.root, bounds=self.bounds)
-            if (
-                not self.record["parent"]
-                and os.environ.get("LIUXIN_TEST_ALLOW_PARALLEL") != "1"
-            ):
-                if any(_active_run(self.root, r) for _, r in records(self.root)):
-                    raise CleanupError(
-                        "Another test run is active; use LIUXIN_TEST_ALLOW_PARALLEL=1 explicitly"
-                    )
-            self.lease = run_lease(self.root / "runs" / (self.id + ".lock"))
-            if not self.lease.__enter__():
-                raise CleanupError("Run lease collision")
-            atomic_json(self.path, self.record)
-            self.scratch.mkdir(mode=0o700)
-            self.evidence.mkdir(mode=0o700)
-        if self.activate:
-            env = self.environment()
-            self.previous = {key: os.environ.get(key) for key in env}
-            os.environ.update(env)
-            tempfile.tempdir = str(self.scratch / "tmp")
-            sys.dont_write_bytecode = True
-        return self
+        owns_lease = False
+        try:
+            _recover(self.root)
+            with registry_lock(self.root):
+                prune_evidence(self.root)
+                check_budget(self.root, bounds=self.bounds)
+                if (
+                    not self.record["parent"]
+                    and os.environ.get("LIUXIN_TEST_ALLOW_PARALLEL") != "1"
+                ):
+                    if any(_active_run(self.root, r) for _, r in records(self.root)):
+                        raise CleanupError(
+                            "Another test run is active; use LIUXIN_TEST_ALLOW_PARALLEL=1 explicitly"
+                        )
+                self.lease = run_lease(self.root / "runs" / (self.id + ".lock"))
+                if not self.lease.__enter__():
+                    self.lease.__exit__(None, None, None)
+                    self.lease = None
+                    raise CleanupError("Run lease collision")
+                owns_lease = True
+                atomic_json(self.path, self.record)
+                self.scratch.mkdir(mode=0o700)
+                self.evidence.mkdir(mode=0o700)
+            if self.activate:
+                env = self.environment()
+                self.previous = {key: os.environ.get(key) for key in env}
+                self.previous_temp = tempfile.tempdir
+                self.previous_bytecode = sys.dont_write_bytecode
+                self._activated = True
+                os.environ.update(env)
+                tempfile.tempdir = str(self.scratch / "tmp")
+                sys.dont_write_bytecode = True
+            return self
+        except BaseException as error:
+            # Python does not call __exit__ when __enter__ fails. No test has
+            # started, so partial admission scratch must not be retained.
+            if owns_lease:
+                self.retain = False
+                try:
+                    self.close()
+                except BaseException as cleanup_error:
+                    error.add_note(f"Admission cleanup also failed: {cleanup_error}")
+            raise
 
     def environment(self, base=None):
         env = dict(base or {})
@@ -520,44 +556,72 @@ class Run:
     def close(self):
         if self.closed:
             return
-        self.closed = True
-        if self.activate:
-            tempfile.tempdir = self.previous_temp
-            for key, value in self.previous.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
-            sys.dont_write_bytecode = self.previous_bytecode
-        self.record["state"] = "cleaning"
-        atomic_json(self.path, self.record)
+        if self.lease is None:
+            lease = run_lease(self.root / "runs" / (self.id + ".lock"))
+            if not lease.__enter__():
+                lease.__exit__(None, None, None)
+                raise CleanupError("Another owner is already cleaning this run")
+            self.lease = lease
+        errors = []
         try:
-            from .process import dispose_worker
-
-            workers = set(self.evidence.glob("worker-*.json"))
-            workers.update(
-                self.evidence / name for name in self.record.get("workers", [])
-            )
-            for path in workers:
-                dispose_worker(path)
-            from .resources import recover_resources
-
-            recover_resources(self.root, self.id)
-            if self.retain:
-                self.record.update(state="retained", retain_until=time.time() + 86400)
+            if self._activated:
+                try:
+                    tempfile.tempdir = self.previous_temp
+                    for key, value in self.previous.items():
+                        if value is None:
+                            os.environ.pop(key, None)
+                        else:
+                            os.environ[key] = value
+                    sys.dont_write_bytecode = self.previous_bytecode
+                    self._activated = False
+                except BaseException as error:
+                    errors.append(error)
+            self.record["state"] = "cleaning"
+            try:
+                atomic_json(self.path, self.record)
+            except OSError as error:
+                # In particular, ENOSPC must not stop us freeing owned payload.
+                # The final record is mandatory; this progress update is not.
+                self.record["progress_write_error"] = str(error)
+            except BaseException as error:
+                errors.append(error)
+            try:
+                workers = set(self.evidence.glob("worker-*.json"))
+                workers.update(
+                    self.evidence / name for name in self.record.get("workers", [])
+                )
+                _clean_payload(
+                    self.root, self.id, self.scratch, workers, retain=self.retain
+                )
+                if self.retain:
+                    self.record.update(
+                        state="retained", retain_until=time.time() + 86400
+                    )
+                else:
+                    self.record["state"] = "complete"
+            except BaseException as error:
+                errors.append(error)
+            if errors:
+                self.record.update(
+                    state="cleanup-pending", cleanup_error=str(errors[0])
+                )
             else:
-                remove_tree(self.scratch, self.root / "scratch")
-                self.record["state"] = "complete"
-        except BaseException as exc:
-            self.record.update(state="cleanup-pending", cleanup_error=str(exc))
-            raise
-        finally:
+                self.record.pop("cleanup_error", None)
             self.record["finished"] = time.time()
             try:
                 atomic_json(self.path, self.record)
-            finally:
-                if self.lease:
-                    self.lease.__exit__(None, None, None)
+            except BaseException as error:
+                errors.append(error)
+            if errors:
+                for extra in errors[1:]:
+                    errors[0].add_note(f"Additional cleanup failure: {extra}")
+                raise errors[0]
+            # A failed close remains retryable after I/O or resource recovery.
+            self.closed = True
+        finally:
+            if self.lease is not None:
+                lease, self.lease = self.lease, None
+                lease.__exit__(None, None, None)
 
     def __exit__(self, kind, error, traceback):
         try:

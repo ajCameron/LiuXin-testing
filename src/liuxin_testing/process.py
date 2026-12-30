@@ -26,6 +26,25 @@ from .ownership import (
 )
 
 
+class WorkerEvidenceError(OSError):
+    """The worker stopped, but its final evidence could not be persisted."""
+
+
+# Only failed writes after verified physical disposal are remembered. This also
+# lets an interactive owner retry evidence while its own PID is still alive.
+_pending_disposals = {}
+
+
+def _write_disposed(path, record):
+    finished = dict(record, disposed=True)
+    try:
+        atomic_json(path, finished)
+    except OSError as error:
+        _pending_disposals[path] = record
+        raise WorkerEvidenceError(str(error)) from error
+    _pending_disposals.pop(path, None)
+
+
 def group_members(pgid):
     found = []
     if os.name == "nt":
@@ -139,6 +158,10 @@ def dispose_worker(path):
             raise CleanupError("Worker registration is still active; retry cleanup")
         record = read_json(path)
         if record.get("disposed"):
+            _pending_disposals.pop(path, None)
+            return
+        if _pending_disposals.get(path) == record:
+            _write_disposed(path, record)
             return
         phase = record.get("phase")
         if phase != "prepared" and alive(record["guard"]):
@@ -148,15 +171,20 @@ def dispose_worker(path):
             # ready and the guard grants running. A late bootstrap observes this
             # cancellation under this lease and exits without executing it.
             record.update(disposed=True, phase="cancelled")
+            # Cancellation must persist before scratch can be freed: a late
+            # bootstrap might otherwise still launch the user command.
+            atomic_json(path, record)
         else:
             dispose_record(record)
-            record["disposed"] = True
-        atomic_json(path, record)
+            _write_disposed(path, record)
 
 
 def stop_process(process, *, grace=5):
     """For processes created by owned_process, always close pipes and reap."""
     if getattr(process, "_liuxin_stopped", False):
+        record_path = getattr(process, "_liuxin_record", None)
+        if record_path in _pending_disposals:
+            dispose_worker(record_path)
         return
     try:
         job = getattr(process, "_liuxin_job", None)
@@ -172,8 +200,7 @@ def stop_process(process, *, grace=5):
         record_path = getattr(process, "_liuxin_record", None)
         if record_path:
             record = read_json(record_path)
-            record["disposed"] = True
-            atomic_json(record_path, record)
+            _write_disposed(record_path, record)
     finally:
         for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None:
