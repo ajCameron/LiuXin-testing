@@ -33,7 +33,14 @@ def identity(pid=None):
     # Linux epoch creation times move when the system clock is corrected. The
     # kernel start tick and boot UUID remain stable and still prevent PID reuse.
     if Path("/proc/sys/kernel/random/boot_id").exists():
-        fields = Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()
+        try:
+            stat_text = Path(f"/proc/{process.pid}/stat").read_text()
+        except (FileNotFoundError, ProcessLookupError) as error:
+            # Exit before open gives ENOENT; exit after open can give ESRCH on
+            # read. Both mean this process disappeared, as in psutil's API.
+            # Permission and other I/O failures must still fail closed.
+            raise psutil.NoSuchProcess(process.pid) from error
+        fields = stat_text.rsplit(")", 1)[1].split()
         created = int(fields[19])
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     else:

@@ -29,3 +29,17 @@ execution, full native/application/long-soak runs and conservative retention of
 legacy artifacts remain as previously documented. Portable final evidence and
 additional package/consumer verification live in the host's architectural review
 `test-artifact-cleanup-rescan-fixes-2026-12-29.md` and its linked JSON record.
+
+## Linux procfs exit race — 2026-12-30
+
+Integration CI exposed ESRCH when an inspected process exits after its procfs stat
+file is opened but before it is read. Normalize only ENOENT/ESRCH from that stat
+read to `psutil.NoSuchProcess`; liveness and descendant snapshots can then treat
+it as an ordinary exit. Permission errors and other I/O errors remain failures.
+
+`tests/test_process_exit_races.py` reproduces the kernel behavior using real open
+procfs descriptors. Guard-level regressions force that race while a separate,
+escaped process keeps writing: normal and nonzero command exit codes survive,
+the writer is stopped, and scratch is removed. Negative tests preserve the
+fail-closed treatment of permission and unexpected I/O errors. Five regressions
+failed against the prior implementation; all seven passed after the repair.
