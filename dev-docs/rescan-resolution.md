@@ -1,0 +1,31 @@
+# Second-review repairs — 2026-12-29
+
+All six findings from the host's second cleanup review are repaired locally.
+Original evidence remains a historical snapshot; this page describes the follow-up.
+
+| Finding | Repair | Regression evidence |
+| --- | --- | --- |
+| RS-01 | A bootstrap registers before command release; launch and cancellation share a lease; missing expected records stay pending. Native Windows uses the real interpreter with its virtualenv preserved, then assigns its Job before release. | Forced guard exits before spawn, after spawn and after release; missing evidence; Windows descendants/held files; original lifecycle suite. |
+| RS-02 | Both nested Gutenberg configs load the plugin and declare no retention; their test requirements and instructions are explicit. Inventory now covers 121 configs. | Success/failure with actual explicit configs and ordinary discovery from copied package-root configs. |
+| RS-03 | Provisioned benchmark copies and maintenance scratch belong to Run; retained copies get a 24-hour lease; PostgreSQL schemas use shared reservation/release. | Provisioning success, retention and abrupt recovery; maintenance main success/failure; real SQLite/PostgreSQL failure cleanup and actual abrupt PostgreSQL benchmark recovery. |
+| RS-04 | Stream/format APIs use run_process; artifact verification owns its temp environment and commands; standalone entry points self-supervise; CI wraps every identified lane. | Cancellation of both real runner implementations; CI contract; host verification/long-runner regressions. |
+| RS-05 | Connect/lock/statement timeouts plus a five-second contained resource-worker operation deadline; recovery uses per-run leases outside the admission lock. | Locked schema retry, unreachable connection, injected blocking worker and admission during another run's external recovery. |
+| RS-06 | Closed local retained runs no longer block admission or require creator exit for expiry; foreign owners remain protected. Parsed early pytest options are honored, and owned paths are reapplied after final parsing. | Repeated Run and pytest.main use, actual retention flag, expired foreign records, arbitrary basetemp with a real test rather than collection only. |
+
+Final helper acceptance: **42 passed / 2 skipped on Linux**, **35 passed / 9 skipped
+on native Windows**. The host checks passed **114 tests**. A disposable PostgreSQL
+cluster passed **19 tests**, including the two new cleanup cases; those two also
+passed again after moving to the database suite so the existing PostgreSQL CI lane
+executes them. All probe servers/writers and scratch payloads were disposed.
+
+The full maintenance workload currently encounters the host's existing
+`CatalogueOwnedError` when it constructs a second Core owner. Core code was not
+changed: both SQLite and PostgreSQL failure exits preserved reports and cleaned
+payloads; an abrupt PostgreSQL exit was also recovered. Controlled normal/failure
+main tests verify the allocation boundary independently of that workload issue.
+
+No commits or publication occurred. The immutable helper/workflow CI pins, macOS
+execution, full native/application/long-soak runs and conservative retention of
+legacy artifacts remain as previously documented. Portable final evidence and
+additional package/consumer verification live in the host's architectural review
+`test-artifact-cleanup-rescan-fixes-2026-12-29.md` and its linked JSON record.

@@ -1,0 +1,3 @@
+include requirements-testing.txt
+recursive-include dev-docs *.md *.txt *.json
+recursive-include tests *.py

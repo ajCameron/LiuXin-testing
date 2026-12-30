@@ -1,0 +1,16 @@
+tests/catalog/test_write_boundary_parity.py
+tests/core/test_configuration_workers.py
+tests/core/test_durable_maintenance.py
+tests/core/test_native_metadata_postgres_live.py
+tests/databases/test_change_log_postgres_live.py
+tests/databases/test_database_creation_postgres_live.py
+tests/databases/test_driver_plugin_postgres_safety.py
+tests/databases/test_driver_value_parity.py
+tests/databases/test_maintenance_runtime.py
+tests/databases/test_maintenance_writers.py
+tests/databases/test_normalized_identity_connections.py
+tests/databases/test_row_write_safety_postgres_live.py
+tests/databases/test_transaction_ownership_postgres_live.py
+tests/storage/test_deletion_policy_durable.py
+tests/storage/test_storage_manager_postgres_live.py
+tests/databases/api/test_portable_macros_postgres_live.py
